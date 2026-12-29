@@ -12,7 +12,8 @@ h1{margin:0;font-size:26px}p{margin:8px 0;color:var(--dim)}
 input,textarea,button,.btn{font:inherit;width:100%;padding:11px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);margin-top:8px}
 button,.btn{display:block;text-align:center;cursor:pointer;background:var(--accent);color:var(--on);border:0;font-weight:600}
 textarea{height:64px;font:12px monospace}
-#qr svg{display:block;width:100%;height:auto;background:#fff;border-radius:8px}
+video{display:block;width:100%;border-radius:8px;margin-top:8px}
+#qr svg{display:block;max-width:320px;margin:auto;width:100%;height:auto;background:#fff;border-radius:8px}
 #log{height:52vh;overflow-y:auto;background:var(--card);border-radius:12px;padding:8px 12px}
 .m{margin:8px 0;overflow-wrap:anywhere}.m b{display:block;font-size:13px}
 .sys{color:var(--dim);font-size:13px;text-align:center}
@@ -29,9 +30,12 @@ textarea{height:64px;font:12px monospace}
 </section>
 
 <section id="pair" hidden>
-<div id="out"><p id="outHelp"></p><div id="qr"></div><textarea id="mine" readonly></textarea><button id="copy">Copy code</button></div>
-<div id="in"><p id="inHelp"></p><label class="btn">Scan QR (take a photo)<input id="photo" type="file" accept="image/*" capture="environment" hidden></label>
-<textarea id="theirs" placeholder="Or paste their code here"></textarea><button id="use">Connect</button></div>
+<div id="out"><p id="outHelp"></p><div id="qr"></div></div>
+<div id="in"><p id="inHelp"></p><button id="scan">Scan with camera</button><video id="video" playsinline muted hidden></video></div>
+<details id="alt"><summary>Camera not working?</summary>
+<div id="mineBox"><textarea id="mine" readonly></textarea><button id="copy">Copy my code</button></div>
+<div id="theirBox"><textarea id="theirs" placeholder="Paste their code here"></textarea><button id="use">Connect</button>
+<label class="btn">Use a photo of their code<input id="photo" type="file" accept="image/*" capture="environment" hidden></label></div></details>
 <button id="cancel">Cancel</button>
 </section>
 
@@ -12511,7 +12515,7 @@ function wire(dc) {
     pending = null;
     if (!isHost) { upstream = dc; tx(dc, {k: 'hi', user: me}); }
     $('add').hidden = !isHost;
-    screen('chat'); status('Connected.');
+    stopCam(); screen('chat'); status('Connected.');
   };
   dc.onmessage = e => {
     const m = JSON.parse(e.data);
@@ -12530,23 +12534,78 @@ function wire(dc) {
   };
 }
 
-// Pairing codes: compressed connection description
-const squeeze = async (bytes, S) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new S('deflate-raw'))).arrayBuffer());
-const pack = async s => btoa(String.fromCharCode(...await squeeze(new TextEncoder().encode(s), CompressionStream)));
-const unpack = async c => new TextDecoder().decode(await squeeze(Uint8Array.from(atob(c.slice(1)), x => x.charCodeAt(0)), DecompressionStream));
+// Pairing code: only what the other side needs. The rest of the connection description is standard.
+function pack(type, sdp) {
+  const get = k => sdp.match(new RegExp('a=' + k + ':(.+)'))[1];
+  const fp = btoa(String.fromCharCode(...get('fingerprint').split(' ')[1].split(':').map(h => parseInt(h, 16))));
+  const ip = $('ip').value.trim().replace(/,/g, '.');
+  let found = [...sdp.matchAll(/a=candidate:\S+ 1 udp \d+ (\S+) (\d+) typ host/gi)]
+    .map(m => [/^(\d{1,3}\.){3}\d{1,3}$/.test(ip) && m[1].endsWith('.local') ? ip : m[1], m[2]]);
+  const v4 = found.filter(c => /^[\d.]+$/.test(c[0]));
+  if (v4.length) found = v4;
+  return [type, get('ice-ufrag'), get('ice-pwd'), fp, ...found.slice(0, 3).map(c => c.join('/'))].join(',');
+}
+function unpack(code) {
+  const [type, ufrag, pwd, fp, ...cands] = code.split(',');
+  const hex = [...atob(fp)].map(c => c.charCodeAt(0).toString(16).padStart(2, '0').toUpperCase()).join(':');
+  return ['v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0', 'a=mid:0',
+    'a=ice-ufrag:' + ufrag, 'a=ice-pwd:' + pwd, 'a=fingerprint:sha-256 ' + hex,
+    'a=setup:' + (type === 'O' ? 'actpass' : 'active'), 'a=sctp-port:5000', 'a=max-message-size:262144',
+    ...cands.map((c, i) => { const [h, p] = c.split('/'); return `a=candidate:${i + 1} 1 udp ${2113937151 - i} ${h} ${p} typ host`; }),
+    ''].join('\r\n');
+}
 
-async function showCode(prefix, pc) {
+let stream = null, scanId = 0;
+function stopCam() {
+  scanId++;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').hidden = true;
+}
+function view(out, inp) {
+  stopCam();
+  $('out').hidden = $('mineBox').hidden = !out;
+  $('in').hidden = $('theirBox').hidden = !inp;
+  screen('pair');
+}
+async function startCam() {
+  stopCam();
+  const id = scanId;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
+    if (id !== scanId) return s.getTracks().forEach(t => t.stop());
+    stream = s;
+    const v = $('video');
+    v.srcObject = s; v.hidden = false;
+    await v.play();
+    const c = document.createElement('canvas'), g = c.getContext('2d', {willReadFrequently: true});
+    (function tick() {
+      if (id !== scanId) return;
+      if (v.videoWidth) {
+        c.width = v.videoWidth; c.height = v.videoHeight;
+        g.drawImage(v, 0, 0);
+        const found = jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+        if (found && found.data[0] === (isHost ? 'A' : 'O')) { stopCam(); return accept(found.data); }
+      }
+      setTimeout(tick, 150);
+    })();
+  } catch {
+    if (id !== scanId) return;
+    status('The live camera isn’t available here. Use the options below.');
+    $('alt').open = true;
+  }
+}
+
+async function showCode(type, pc) {
   if (pc.iceGatheringState !== 'complete') await new Promise(done => {
     pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && done());
     setTimeout(done, 3000);
   });
-  let sdp = pc.localDescription.sdp.split('\r\n').filter(l => !/^a=candidate.* tcp /i.test(l)).join('\r\n');
-  const ip = $('ip').value.trim().replace(/,/g, '.');
-  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) sdp = sdp.replace(/ [\w-]+\.local /g, ` ${ip} `);
-  pc.mineHidden = sdp.includes('.local ');
-  const code = prefix + await pack(sdp);
+  const code = pack(type, pc.localDescription.sdp);
+  pc.mineHidden = code.includes('.local');
   $('mine').value = code;
-  const q = qrcode(0, 'L');
+  const q = qrcode(0, 'M');
   q.addData(code); q.make();
   $('qr').innerHTML = q.createSvgTag({cellSize: 4, margin: 16, scalable: true});
 }
@@ -12556,32 +12615,31 @@ async function invite() {
   wire(pc.createDataChannel('chat'));
   await pc.setLocalDescription(await pc.createOffer());
   await showCode('O', pc);
-  $('outHelp').textContent = '1. On the other device, tap “Join a chat” and scan this.';
-  $('inHelp').textContent = '2. Then scan the reply shown on that device.';
-  $('out').hidden = $('in').hidden = false;
-  screen('pair');
+  $('outHelp').textContent = '1. On the other device, tap “Join a chat” and point its camera here.';
+  $('inHelp').textContent = '2. When it shows a reply code, scan it.';
+  view(true, true);
 }
 async function accept(raw) {
   const code = raw.replace(/\s/g, '');
   try {
     if (code[0] !== (isHost ? 'A' : 'O')) throw new Error('wrong code');
+    const sdp = unpack(code);
     if (isHost) {
-      const pc = pending, sdp = await unpack(code);
-      pc.theirsHidden = sdp.includes('.local ');
-      status('Connecting…');
+      const pc = pending;
+      pc.theirsHidden = code.includes('.local');
+      stopCam(); status('Connecting…');
       await pc.setRemoteDescription({type: 'answer', sdp});
       setTimeout(() => pending === pc && fail(pc), 30000);
     } else {
       pending?.close();
       const pc = pending = newPeer();
+      pc.theirsHidden = code.includes('.local');
       pc.ondatachannel = e => wire(e.channel);
-      const sdp = await unpack(code);
-      pc.theirsHidden = sdp.includes('.local ');
       await pc.setRemoteDescription({type: 'offer', sdp});
       await pc.setLocalDescription(await pc.createAnswer());
       await showCode('A', pc);
-      $('outHelp').textContent = 'Now let the host scan this reply. The chat opens by itself.';
-      $('out').hidden = false; $('in').hidden = true;
+      $('outHelp').textContent = 'Now scan this reply with the host’s camera. The chat opens by itself.';
+      view(true, false);
       status('Waiting for the host…');
     }
     $('theirs').value = '';
@@ -12589,23 +12647,23 @@ async function accept(raw) {
     status('That code didn’t work. Use the newest code from the other device.');
   }
 }
-
 async function begin(host) {
   me.name = $('name').value.trim();
   if (!me.name) return status('Type your name first.');
   isHost = host;
   await askPermission();
   if (host) { roster([me]); return invite(); }
-  $('inHelp').textContent = 'Scan the invite on the host’s screen.';
-  $('out').hidden = true; $('in').hidden = false;
-  screen('pair');
+  $('inHelp').textContent = 'Point the camera at the invite code on the host’s screen.';
+  view(false, true);
+  startCam();
 }
 $('host').onclick = () => begin(true);
 $('join').onclick = () => begin(false);
 $('add').onclick = invite;
+$('scan').onclick = startCam;
 $('use').onclick = () => accept($('theirs').value);
 $('copy').onclick = () => { $('mine').select(); document.execCommand('copy'); status('Code copied.'); };
-$('cancel').onclick = () => { pending?.close(); pending = null; screen(peers.size ? 'chat' : 'start'); };
+$('cancel').onclick = () => { stopCam(); pending?.close(); pending = null; screen(peers.size ? 'chat' : 'start'); };
 $('photo').onchange = async e => {
   const file = e.target.files[0];
   e.target.value = '';
@@ -12618,8 +12676,7 @@ $('photo').onchange = async e => {
   c.width = img.width * s; c.height = img.height * s;
   const g = c.getContext('2d');
   g.drawImage(img, 0, 0, c.width, c.height);
-  const d = g.getImageData(0, 0, c.width, c.height);
-  const found = jsQR(d.data, d.width, d.height);
+  const found = jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
   found ? accept(found.data) : status('No QR code found. Try a closer, sharper photo.');
 };
 $('send').onsubmit = e => {
