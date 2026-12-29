@@ -25,6 +25,7 @@ textarea{height:64px;font:12px monospace}
 <input id="name" maxlength="20" placeholder="Your name">
 <button id="host">Start a chat</button>
 <button id="join">Join a chat</button>
+<details><summary>Not connecting?</summary><p>On one device, type its Wi-Fi IP address (shown in Wi-Fi settings under your network), then start or join.</p><input id="ip" inputmode="decimal" placeholder="For example 192.168.1.5"></details>
 </section>
 
 <section id="pair" hidden>
@@ -12482,10 +12483,26 @@ function announce(text) {
   broadcast({k: 'note', text}); broadcast({k: 'roster', list});
 }
 
+// Browsers hide the local address behind a ".local" name that many networks can't look up.
+// Camera or microphone permission makes them share the real address.
+async function askPermission() {
+  if (!navigator.mediaDevices) return;
+  status('Tap “Allow” if asked for the camera or mic. It helps the devices find each other.');
+  for (const kind of ['video', 'audio']) {
+    try { (await navigator.mediaDevices.getUserMedia({[kind]: true})).getTracks().forEach(t => t.stop()); break; }
+    catch (e) { if (e.name === 'NotAllowedError') break; }
+  }
+  status('Messages go straight between devices.');
+}
+function fail(pc) {
+  status(pc.mineHidden && pc.theirsHidden
+    ? 'Could not connect because both devices hid their address. Tap Cancel on both, allow the camera, or use “Not connecting?” on the first screen.'
+    : 'Could not connect. This Wi-Fi may block devices from reaching each other. Connect both to a phone hotspot, then tap Cancel on both and try again.');
+}
 function newPeer() {
   const pc = new RTCPeerConnection({iceServers: []});
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed') status('Could not connect. Check both devices are on the same Wi-Fi, then cancel and try again.');
+    if (pc.connectionState === 'failed') fail(pc);
   };
   return pc;
 }
@@ -12523,7 +12540,10 @@ async function showCode(prefix, pc) {
     pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && done());
     setTimeout(done, 3000);
   });
-  const sdp = pc.localDescription.sdp.split('\r\n').filter(l => !/^a=candidate.* tcp /i.test(l)).join('\r\n');
+  let sdp = pc.localDescription.sdp.split('\r\n').filter(l => !/^a=candidate.* tcp /i.test(l)).join('\r\n');
+  const ip = $('ip').value.trim().replace(/,/g, '.');
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) sdp = sdp.replace(/ [\w-]+\.local /g, ` ${ip} `);
+  pc.mineHidden = sdp.includes('.local ');
   const code = prefix + await pack(sdp);
   $('mine').value = code;
   const q = qrcode(0, 'L');
@@ -12546,13 +12566,18 @@ async function accept(raw) {
   try {
     if (code[0] !== (isHost ? 'A' : 'O')) throw new Error('wrong code');
     if (isHost) {
-      await pending.setRemoteDescription({type: 'answer', sdp: await unpack(code)});
+      const pc = pending, sdp = await unpack(code);
+      pc.theirsHidden = sdp.includes('.local ');
       status('Connecting…');
+      await pc.setRemoteDescription({type: 'answer', sdp});
+      setTimeout(() => pending === pc && fail(pc), 30000);
     } else {
       pending?.close();
       const pc = pending = newPeer();
       pc.ondatachannel = e => wire(e.channel);
-      await pc.setRemoteDescription({type: 'offer', sdp: await unpack(code)});
+      const sdp = await unpack(code);
+      pc.theirsHidden = sdp.includes('.local ');
+      await pc.setRemoteDescription({type: 'offer', sdp});
       await pc.setLocalDescription(await pc.createAnswer());
       await showCode('A', pc);
       $('outHelp').textContent = 'Now let the host scan this reply. The chat opens by itself.';
@@ -12565,10 +12590,11 @@ async function accept(raw) {
   }
 }
 
-function begin(host) {
+async function begin(host) {
   me.name = $('name').value.trim();
   if (!me.name) return status('Type your name first.');
   isHost = host;
+  await askPermission();
   if (host) { roster([me]); return invite(); }
   $('inHelp').textContent = 'Scan the invite on the host’s screen.';
   $('out').hidden = true; $('in').hidden = false;
